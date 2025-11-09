@@ -178,13 +178,19 @@ fn satisfy_constraints(prices: &NonEmpty<Price>, device: &Device) -> BTreeSet<Da
             .unwrap_or(prices.len());
         let enable_per_window = (ratio_min * window_size as f32).ceil() as usize;
         for window in prices.iter().collect_vec().windows(window_size) {
-            window
+            let (win_enabled, win_disabled): (Vec<_>, Vec<_>) = window
                 .iter()
                 .sorted_by_key(|p| p.price)
-                .take(enable_per_window)
-                .for_each(|p| {
-                    enabled.insert(p.timestamp);
-                });
+                .map(|p| p.timestamp)
+                .partition(|t| enabled.contains(t));
+            if enable_per_window > win_enabled.len() {
+                win_disabled
+                    .into_iter()
+                    .take(enable_per_window - win_enabled.len())
+                    .for_each(|t| {
+                        enabled.insert(t);
+                    });
+            }
         }
     }
     enabled
@@ -241,11 +247,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     continue; // time in the past, no need to process
                 }
             }
-            print!(
+            let str = format!(
                 "{} ({:7.2} EUR/MWh):",
                 price.timestamp.with_timezone(&Tallinn).naive_local(),
                 price.price
             );
+            if opt.dry_run && SystemTime::now() > price.timestamp.into() {
+                print!("{}", str.dimmed());
+            } else {
+                print!("{}", str);
+            }
             let mut cmds = Vec::with_capacity(constraints_satisfied.len());
             for (dev_name, (dev_conf, enable_times)) in &constraints_satisfied {
                 if enable_times.contains(&price.timestamp) {
