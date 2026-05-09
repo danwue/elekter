@@ -66,6 +66,63 @@ If the `window` parameter is not specified, the ratio will be enforced for the w
 
 Note that all prices are always without value added taxes (VAT) and in EUR/MWh.
 
+## NixOS Service
+
+This repository exposes a flake package and a NixOS module. Add it as an input to your system flake and import the module:
+
+```nix
+{
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    elekter.url = "github:danwue/elekter";
+  };
+
+  outputs =
+    { nixpkgs, elekter, ... }:
+    {
+      nixosConfigurations.example-host = nixpkgs.lib.nixosSystem {
+        system = "x86_64-linux";
+        modules = [
+          elekter.nixosModules.default
+          (
+            { lib, pkgs, ... }:
+            {
+              services.elekter = {
+                enable = true;
+
+                settings = {
+                  package = {
+                    # Rates based on selected network package, in EUR/MWh without VAT.
+                    day = 36.93548387096774;
+                    night = 20.967741935483872;
+                  };
+
+                  floor = {
+                    threshold = 25.0;
+                    ratio_min = 0.5;
+                    cmd_on = [ (lib.getExe pkgs.curl) "http://192.168.1.30/relay/0?turn=on" ];
+                    cmd_off = [ (lib.getExe pkgs.curl) "http://192.168.1.30/relay/0?turn=off" ];
+                  };
+
+                  water = {
+                    threshold = 25.0;
+                    ratio_min = 0.15;
+                    window = "9h";
+                    cmd_on = [ (lib.getExe pkgs.curl) "http://192.168.1.31/relay/0?turn=on" ];
+                    cmd_off = [ (lib.getExe pkgs.curl) "http://192.168.1.31/relay/0?turn=off" ];
+                  };
+                };
+              };
+            }
+          )
+        ];
+      };
+    };
+}
+```
+
+The module writes `services.elekter.settings` as a TOML configuration file, runs the daemon as a systemd service with `DynamicUser=true`, and sets `Restart=on-failure` so systemd respawns it after crashes.
+
 ## Authors
 
 <a href="https://github.com/danwue/elekter/graphs/contributors">
