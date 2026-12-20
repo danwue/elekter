@@ -1,292 +1,307 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
-    process::Command,
-    thread,
-    time::{Duration, SystemTime},
+    collections::BTreeMap,
+    process::Stdio,
+    sync::{Arc, Mutex},
+    time::Duration,
 };
 
-use chrono::{DateTime, Datelike, Days, NaiveTime, Timelike, Utc};
+use axum::{
+    Json, Router,
+    extract::State,
+    http::StatusCode,
+    response::{Html, IntoResponse, Response},
+    routing::{get, post},
+};
+use chrono::{DateTime, Datelike, Days, DurationRound, NaiveTime, TimeDelta, Timelike, Utc};
 use chrono_tz::{Europe::Tallinn, Tz};
-use colored::Colorize;
-use itertools::Itertools;
 use nonempty::NonEmpty;
 use ordered_float::NotNan;
-use reqwest::blocking::Client;
-use serde::Deserialize;
-use structopt::{
-    StructOpt,
-    clap::{crate_authors, crate_description, crate_name},
+use serde::{Deserialize, Serialize};
+use tokio::{
+    net::TcpListener,
+    process::Command,
+    task::JoinHandle,
+    time::{sleep, timeout},
 };
-use validator::{Validate, ValidationError};
 
-fn must_be_true(v: &bool) -> Result<(), ValidationError> {
-    if *v {
-        Ok(())
-    } else {
-        Err(ValidationError::new("must_be_true"))
-    }
-}
+type Error = Box<dyn std::error::Error>;
 
-fn validate_constraints(v: &Device) -> Result<(), ValidationError> {
-    if v.window.is_some() && (v.ratio_min.is_none() && v.ratio_max.is_none()) {
-        Err(ValidationError::new(
-            "Window can only be specified if either ratio_min or ratio_max is specified",
-        ))
-    } else if v.threshold.is_none() && v.ratio_max.is_some() {
-        Err(ValidationError::new(
-            "Threshold is needed i ratio_max is specified",
-        ))
-    } else if let Some(ratio_min) = v.ratio_min
-        && let Some(ratio_max) = v.ratio_max
-        && ratio_min > ratio_max
-    {
-        Err(ValidationError::new(
-            "ratio_max must be bigger than ratio_min",
-        ))
-    } else {
-        Ok(())
-    }
-}
+const PRICES_URL: &str = "https://dashboard.elering.ee/api/nps/price";
+const STEP: TimeDelta = TimeDelta::minutes(15);
+const TIMEOUT: Duration = Duration::from_secs(30);
 
-#[derive(StructOpt)]
-#[structopt(author = crate_authors!(), name = crate_name!(), about = crate_description!())]
-struct Opt {
-    /// Simulate current day, without executing any commands
-    #[structopt(short = "n", long)]
-    dry_run: bool,
-
-    /// TOML configuration file
-    #[structopt(parse(from_os_str))]
-    config: PathBuf,
-}
-
-#[derive(Deserialize, Validate)]
-struct Conf {
+#[derive(Deserialize)]
+struct App {
     package: Package,
     #[serde(flatten)]
-    #[validate(nested)]
     devices: BTreeMap<String, Device>,
+    #[serde(skip)]
+    slots: Vec<Slot>,
+    #[serde(skip)]
+    running: BTreeMap<String, JoinHandle<()>>,
 }
 
-#[derive(Deserialize, Validate)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-#[validate(schema(function = "validate_constraints"))]
 struct Device {
     threshold: Option<NotNan<f32>>,
-    #[validate(range(min = 0.0, max = 1.0))]
-    ratio_min: Option<NotNan<f32>>,
-    #[validate(range(min = 0.0, max = 1.0))]
-    ratio_max: Option<NotNan<f32>>,
+    ratio_min: Option<f32>,
+    ratio_max: Option<f32>,
     #[serde(default, with = "humantime_serde::option")]
     window: Option<Duration>,
     cmd_on: NonEmpty<String>,
     cmd_off: NonEmpty<String>,
 }
 
-#[derive(Deserialize, Validate)]
-struct PriceResponse {
-    #[validate(custom(function = "must_be_true", message = "success must be true"))]
-    success: bool,
-    data: Data,
-}
-#[derive(Deserialize)]
-struct Data {
-    ee: NonEmpty<Price>,
-}
-#[derive(Deserialize)]
-struct Price {
-    #[serde(with = "chrono::serde::ts_seconds")]
-    timestamp: DateTime<Utc>,
-    price: NotNan<f32>,
-}
 #[derive(Deserialize)]
 struct Package {
     day: NotNan<f32>,
     night: NotNan<f32>,
 }
 
-fn load_config(file: &PathBuf) -> Result<Conf, Box<dyn std::error::Error>> {
-    Ok(toml::from_str(&std::fs::read_to_string(file)?)?)
+fn parse_config(text: &str) -> Result<App, Error> {
+    let app: App = toml::from_str(text)?;
+    for (name, device) in &app.devices {
+        let min = device.ratio_min.unwrap_or(0.0);
+        let max = device.ratio_max.unwrap_or(1.0);
+        if !(0.0 <= min && min <= max && max <= 1.0) {
+            return Err(format!("{name}: expected 0 <= ratio_min <= ratio_max <= 1").into());
+        }
+        if device.window.is_some() && device.ratio_min.is_some() == device.ratio_max.is_some() {
+            return Err(
+                format!("{name}: window requires exactly one of ratio_min or ratio_max").into(),
+            );
+        }
+        if device.ratio_max.is_some() && device.threshold.is_none() {
+            return Err(format!("{name}: ratio_max requires threshold").into());
+        }
+    }
+    Ok(app)
 }
 
-fn fetch_prices(
-    start: &DateTime<Tz>,
-    end: &DateTime<Tz>,
-) -> Result<NonEmpty<Price>, Box<dyn std::error::Error>> {
+#[derive(Deserialize)]
+struct PriceResponse {
+    success: bool,
+    data: Data,
+}
+
+#[derive(Deserialize)]
+struct Data {
+    ee: NonEmpty<Slot>,
+}
+
+async fn fetch_prices(url: &str, start: DateTime<Tz>) -> Result<NonEmpty<Slot>, Error> {
+    let end = start + Days::new(1) - TimeDelta::seconds(1);
     let params = [("start", start.to_rfc3339()), ("end", end.to_rfc3339())];
-    let prices: PriceResponse = Client::new()
-        .get("https://dashboard.elering.ee/api/nps/price")
+    let prices: PriceResponse = reqwest::Client::builder()
+        .build()?
+        .get(url)
         .query(&params)
-        .send()?
-        .json()?;
-    prices.validate()?;
+        .timeout(TIMEOUT)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    if !prices.success {
+        return Err("Elering returned success=false".into());
+    }
     Ok(prices.data.ee)
 }
 
-fn add_grid_rate(price: &Price, package: &Package) -> Price {
-    let local_time = price.timestamp.with_timezone(&Tallinn);
-    let local_time_hour = local_time.hour();
-    let current_grid =
-        if (7..22).contains(&local_time_hour) && local_time.weekday().number_from_monday() < 6 {
-            package.day
-        } else {
-            package.night
+#[derive(Serialize)]
+struct Output {
+    automatic: bool,
+    forced: Option<bool>,
+}
+
+impl Output {
+    fn on(&self) -> bool {
+        self.forced.unwrap_or(self.automatic)
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct Slot {
+    // Elering sends Unix seconds. The web interface uses an ISO timestamp.
+    #[serde(rename(deserialize = "timestamp"))]
+    #[serde(deserialize_with = "chrono::serde::ts_seconds::deserialize")]
+    start: DateTime<Utc>,
+    price: NotNan<f32>,
+    #[serde(skip_deserializing)]
+    devices: BTreeMap<String, Output>,
+}
+
+fn enabled_slots(device: &Device, slots: &[Slot]) -> Vec<bool> {
+    let mut on: Vec<_> = slots
+        .iter()
+        .map(|s| device.threshold.is_some_and(|limit| s.price <= limit))
+        .collect();
+    let size = device
+        .window
+        .map(|w| (w.as_secs() / STEP.num_seconds() as u64) as usize)
+        .unwrap_or(slots.len())
+        .clamp(1, slots.len());
+    let min = (device.ratio_min.unwrap_or(0.0) * size as f32).ceil() as usize;
+    let max = (device.ratio_max.unwrap_or(1.0) * size as f32).floor() as usize;
+    if min == 0 && max == size {
+        return on;
+    }
+    for start in 0..=slots.len() - size {
+        let mut order: Vec<_> = (start..start + size).collect();
+        // Minimums reuse enabled slots across windows. Maximums rank by price alone.
+        order.sort_by_key(|&i| (min > 0 && !on[i], slots[i].price));
+        for (rank, i) in order.into_iter().enumerate() {
+            on[i] = rank < min || (on[i] && rank < max);
+        }
+    }
+    on
+}
+
+fn run_command(name: String, cmd: &NonEmpty<String>) -> JoinHandle<()> {
+    let (program, args) = cmd.split_first();
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    tokio::spawn(async move {
+        match timeout(TIMEOUT, command.status()).await {
+            Ok(Ok(status)) if status.success() => (),
+            Ok(Ok(status)) => eprintln!("{name}: {status}"),
+            Ok(Err(err)) => eprintln!("{name}: {err}"),
+            Err(_) => eprintln!("{name}: command timed out"),
+        }
+    })
+}
+
+type Shared = Arc<Mutex<App>>;
+
+#[derive(Deserialize)]
+struct Override {
+    device: String,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+    forced: Option<bool>,
+}
+
+impl App {
+    fn schedule(&mut self, prices: NonEmpty<Slot>) {
+        self.slots = prices.into();
+        let Package { day, night } = self.package;
+        for slot in &mut self.slots {
+            let time = slot.start.with_timezone(&Tallinn);
+            let daytime = (7..22).contains(&time.hour()) && time.weekday().number_from_monday() < 6;
+            slot.price += if daytime { day } else { night };
+        }
+        for (name, device) in &self.devices {
+            let enabled = enabled_slots(device, &self.slots);
+            for (slot, automatic) in self.slots.iter_mut().zip(enabled) {
+                let output = Output {
+                    automatic,
+                    forced: None,
+                };
+                slot.devices.insert(name.clone(), output);
+            }
+        }
+    }
+
+    fn dispatch(&mut self, current: DateTime<Utc>, only: Option<&str>) {
+        let Some(slot) = self.slots.iter().find(|s| s.start == current) else {
+            return;
         };
-    Price {
-        price: price.price + current_grid,
-        ..*price
+        for (name, output) in &slot.devices {
+            if only.is_some_and(|device| device != name) {
+                continue;
+            }
+            let device = &self.devices[name];
+            let on = output.on();
+            let cmd = if on { &device.cmd_on } else { &device.cmd_off };
+            // A new override supersedes any command still in flight for this device.
+            let task = run_command(name.clone(), cmd);
+            if let Some(previous) = self.running.insert(name.clone(), task) {
+                previous.abort();
+            }
+        }
+    }
+
+    fn edit(&mut self, edit: Override, current: DateTime<Utc>) -> StatusCode {
+        let start = self.slots.iter().position(|s| s.start == edit.start);
+        let last = self.slots.iter().position(|s| s.start + STEP == edit.end);
+        let (Some(start), Some(last)) = (start, last) else {
+            return StatusCode::BAD_REQUEST;
+        };
+        if edit.start < current || start > last || !self.devices.contains_key(&edit.device) {
+            return StatusCode::BAD_REQUEST;
+        }
+        for slot in &mut self.slots[start..=last] {
+            slot.devices.get_mut(&edit.device).unwrap().forced = edit.forced;
+        }
+        if edit.start == current {
+            self.dispatch(current, Some(&edit.device));
+        }
+        StatusCode::NO_CONTENT
     }
 }
 
-fn satisfy_constraints(prices: &NonEmpty<Price>, device: &Device) -> BTreeSet<DateTime<Utc>> {
-    let mut enabled = BTreeSet::new();
-    if let Some(threshold) = device.threshold {
-        prices
-            .iter()
-            .filter(|p| p.price <= threshold)
-            .for_each(|p| {
-                enabled.insert(p.timestamp);
-            });
-        if let Some(ratio_max) = device.ratio_max {
-            let interval = (prices.last().timestamp.timestamp()
-                - prices.first().timestamp.timestamp()) as usize
-                / (prices.len() - 1);
-            let window_size = device
-                .window
-                .map(|dur| dur.as_secs() as usize / interval)
-                .unwrap_or(prices.len());
-            let max_enable_per_window = (ratio_max * window_size as f32).floor() as usize;
-            for window in prices.iter().collect_vec().windows(window_size) {
-                window
-                    .iter()
-                    .sorted_by_key(|p| p.price)
-                    .skip(max_enable_per_window)
-                    .for_each(|p| {
-                        enabled.remove(&p.timestamp);
-                    });
-            }
-        }
-    }
-    if let Some(ratio_min) = device.ratio_min {
-        let interval = (prices.last().timestamp.timestamp() - prices.first().timestamp.timestamp())
-            as usize
-            / (prices.len() - 1);
-        let window_size = device
-            .window
-            .map(|dur| dur.as_secs() as usize / interval)
-            .unwrap_or(prices.len());
-        let enable_per_window = (ratio_min * window_size as f32).ceil() as usize;
-        for window in prices.iter().collect_vec().windows(window_size) {
-            let (win_enabled, win_disabled): (Vec<_>, Vec<_>) = window
-                .iter()
-                .sorted_by_key(|p| p.price)
-                .map(|p| p.timestamp)
-                .partition(|t| enabled.contains(t));
-            if enable_per_window > win_enabled.len() {
-                win_disabled
-                    .into_iter()
-                    .take(enable_per_window - win_enabled.len())
-                    .for_each(|t| {
-                        enabled.insert(t);
-                    });
-            }
-        }
-    }
-    enabled
+fn current_slot() -> DateTime<Utc> {
+    Utc::now().duration_trunc(STEP).unwrap()
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // parse command line arguments and config file
-    let opt = Opt::from_args();
-    let conf = load_config(&opt.config)?;
-    conf.validate()?;
-
-    for day in std::iter::successors(
-        Some(
-            Utc::now()
-                .with_timezone(&Tallinn)
-                .with_time(NaiveTime::MIN)
-                .unwrap(),
-        ),
-        |d| Some(d.checked_add_days(Days::new(1)).unwrap()),
-    ) {
-        // load market prices for one full day
-        let market_prices = fetch_prices(
-            &day,
-            &day.with_time(
-                NaiveTime::from_num_seconds_from_midnight_opt(24 * 60 * 60 - 1, 0).unwrap(),
-            )
-            .unwrap(),
-        )?;
-
-        // adjust market prices with day/night rates based on selected network package
-        let consumer_prices = market_prices.map(|p| add_grid_rate(&p, &conf.package));
-
-        // calculate enabled times for devices based on constraints
-        let constraints_satisfied: BTreeMap<&String, (&Device, BTreeSet<DateTime<Utc>>)> = conf
-            .devices
-            .iter()
-            .map(|(name, constraints)| {
-                (
-                    name,
-                    (
-                        constraints,
-                        satisfy_constraints(&consumer_prices, constraints),
-                    ),
-                )
-            })
-            .collect();
-
-        for price in consumer_prices {
-            if !opt.dry_run {
-                let sys_time: SystemTime = price.timestamp.into();
-                if let Ok(dur) = sys_time.duration_since(SystemTime::now()) {
-                    thread::sleep(dur);
-                } else {
-                    continue; // time in the past, no need to process
-                }
-            }
-            let str = format!(
-                "{} ({:7.2} EUR/MWh):",
-                price.timestamp.with_timezone(&Tallinn).naive_local(),
-                price.price
-            );
-            if opt.dry_run && SystemTime::now() > price.timestamp.into() {
-                print!("{}", str.dimmed());
-            } else {
-                print!("{}", str);
-            }
-            let mut cmds = Vec::with_capacity(constraints_satisfied.len());
-            for (dev_name, (dev_conf, enable_times)) in &constraints_satisfied {
-                if enable_times.contains(&price.timestamp) {
-                    print!(" {}", dev_name.green());
-                    cmds.push(&dev_conf.cmd_on);
-                } else {
-                    print!(" {}", dev_name.red());
-                    cmds.push(&dev_conf.cmd_off);
-                }
-            }
-            println!();
-
-            if opt.dry_run {
-                continue; // skip executing commands when simulating
-            }
-
-            for cmd in cmds {
-                let (cmd, args) = cmd.split_first();
-                let out = Command::new(cmd).args(args).output()?;
-                if let Some(exit_code) = out.status.code()
-                    && exit_code != 0
-                {
-                    eprintln!("{cmd} {} (exited with {exit_code})", args.join(" "));
-                }
-            }
-        }
-
-        if opt.dry_run {
-            break; // stop after one day when simulating
-        }
-    }
-    Ok(())
+async fn get_schedule(State(app): State<Shared>) -> Response {
+    let app = app.lock().unwrap();
+    let current = current_slot();
+    let first = app.slots.partition_point(|s| s.start < current);
+    Json(&app.slots[first..]).into_response()
 }
+
+async fn set_override(State(app): State<Shared>, Json(edit): Json<Override>) -> StatusCode {
+    app.lock().unwrap().edit(edit, current_slot())
+}
+
+async fn load_day(app: &Shared, current: DateTime<Utc>, url: &str) {
+    let local = current.with_timezone(&Tallinn);
+    let day = local.with_time(NaiveTime::MIN).unwrap();
+    {
+        let mut app = app.lock().unwrap();
+        if app.slots.first().is_some_and(|s| s.start == day) {
+            return;
+        }
+        app.slots.clear();
+    }
+    match fetch_prices(url, day).await {
+        Ok(prices) => app.lock().unwrap().schedule(prices),
+        Err(err) => eprintln!("Could not fetch prices: {err}. Retrying next quarter-hour."),
+    }
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Error> {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.len() != 1 || args[0].as_encoded_bytes().starts_with(b"-") {
+        return Err("Usage: elekter <config.toml>".into());
+    }
+    let app = parse_config(&std::fs::read_to_string(&args[0])?)?;
+    let app = Arc::new(Mutex::new(app));
+
+    let listener = TcpListener::bind("0.0.0.0:8080").await?;
+    let routes = Router::new()
+        .route("/", get(async || Html(include_str!("index.html"))))
+        .route("/api/schedule", get(get_schedule))
+        .route("/api/overrides", post(set_override))
+        .with_state(app.clone());
+    tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+
+    loop {
+        load_day(&app, current_slot(), PRICES_URL).await;
+        let current = current_slot();
+        app.lock().unwrap().dispatch(current, None);
+        let wait = (current + STEP - Utc::now()).to_std().unwrap_or_default();
+        sleep(wait).await;
+    }
+}
+
+#[cfg(test)]
+mod tests;

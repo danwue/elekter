@@ -2,7 +2,8 @@
   lib,
   rustPlatform,
   pkg-config,
-  openssl,
+  aws-lc,
+  cacert,
 }:
 
 let
@@ -16,7 +17,9 @@ rustPlatform.buildRustPackage {
   cargoLock.lockFile = ./Cargo.lock;
 
   nativeBuildInputs = [ pkg-config ];
-  buildInputs = [ openssl ];
+  nativeCheckInputs = [ cacert ];
+  buildInputs = [ aws-lc ];
+  env.AWS_LC_SYS_USE_SYSTEM = true;
 
   meta = {
     description = cargoToml.package.description;
