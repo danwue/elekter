@@ -8,7 +8,7 @@ Run `elekter config.toml` with exactly one TOML file. **Starting the daemon appl
 
 ## Web interface
 
-Open `http://localhost:8080` or `http://<host>:8080` from another computer. The server listens on `0.0.0.0:8080` without authentication. **Anyone who can reach the port can control the configured outputs.** Limit access to a trusted network. The NixOS module leaves firewall settings unchanged.
+Open `http://127.0.0.1:8080` on the machine running elekter. The web interface and API listen only on IPv4 loopback. They require no authentication, so any local user can control the configured outputs.
 
 The grid shows the remaining quarter-hours of today in local Estonian time. Prices include the configured grid rate and exclude VAT. Each device column shows the scheduled state. The daemon does not read back the physical state.
 

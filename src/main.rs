@@ -286,7 +286,7 @@ async fn main() -> Result<(), Error> {
     let app = parse_config(&std::fs::read_to_string(&args[0])?)?;
     let app = Arc::new(Mutex::new(app));
 
-    let listener = TcpListener::bind("0.0.0.0:8080").await?;
+    let listener = TcpListener::bind("127.0.0.1:8080").await?;
     let routes = Router::new()
         .route("/", get(async || Html(include_str!("index.html"))))
         .route("/api/schedule", get(get_schedule))
