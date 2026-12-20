@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>elekter · Today’s schedule</title>
+<style>
+  * { box-sizing: border-box }
+  body { margin: 0; background: #f5f7f8; color: #172e35; font: 15px system-ui, sans-serif; font-variant-numeric: tabular-nums }
+  main { --gap: clamp(10px, 2vw, 24px); max-width: 1120px; height: 100dvh; padding: 0 var(--gap) var(--gap); margin: auto; display: flex; flex-direction: column }
+  header, section, footer, nav, fieldset { display: flex; align-items: center; justify-content: space-between; gap: 12px }
+  header { padding: clamp(12px, 2vw, 20px) 0; border-bottom: 1px solid #dae2e5 }
+  strong { display: flex; align-items: center; gap: 9px; font-size: 23px; letter-spacing: -1px }
+  svg { background: #123f40; border-radius: 9px; padding: 5px }
+  section { padding: clamp(16px, 2vw, 24px) 0; flex-wrap: wrap }
+  h1, h2 { font-size: clamp(22px, 3vw, 26px); letter-spacing: -.8px; margin: 0 }
+  p, time, nav { margin: 5px 0 0; color: #556971; font-size: 14px }
+  nav { gap: 18px; font-size: 13px }
+  .on { background: #d3f3e5; color: #006547 }
+  .off { background: #edf1f4; color: #566a76 }
+  .forced { box-shadow: inset 0 0 0 2px #c78424 }
+  i { display: inline-block; vertical-align: -2px; margin-right: 6px; width: 14px; height: 14px; border-radius: 4px }
+  article { overflow: auto; background: white; border: 1px solid #dce4e7; border-radius: 12px }
+  table { width: 100%; border-spacing: 0; white-space: nowrap; text-align: left; font-size: 14px }
+  th, td { padding: 6px; border-bottom: 1px solid #e8edef }
+  tr:last-child td { border: 0 }
+  tr { background: white }
+  th { position: sticky; top: 0; background: #f9fbfc; z-index: 1; text-align: center; padding-block: 15px }
+  th:first-child, td:first-child { position: sticky; left: 0; width: 138px; text-align: left; padding-left: 20px; background: inherit }
+  th:first-child { background: #f9fbfc; z-index: 2 }
+  th:nth-child(2), td:nth-child(2) { width: 205px; padding-right: 28px; text-align: right }
+  th:last-child, td:last-child { padding-right: 18px }
+  tbody tr:first-child { background: #effaf7; color: #006547; font-weight: 650 }
+  tbody tr:first-child td:first-child { box-shadow: inset 3px 0 #13986f }
+  tbody tr:first-child td:first-child::after { content: 'Now'; background: #087c5d; color: white; padding: 2px 6px; border-radius: 5px; font-size: 11px; margin-left: 10px }
+  td:nth-child(2)::after { content: ''; float: right; width: 82px; height: 6px; margin: 7px 0 0 14px; border-radius: 3px; background: linear-gradient(to right, #89aab7 var(--price), #edf1f4 var(--price)) }
+  button, select { font: inherit; font-weight: 600; color: inherit; border: 0; background: #edf1f4; padding: 10px 16px; border-radius: 7px; cursor: pointer }
+  td button { width: 100%; min-width: 80px; padding: 8px; font-size: 13px }
+  button:hover { filter: brightness(.94) }
+  #message { padding: 36px 12px; text-align: center }
+  #message:empty, #message:not(:empty) + table { display: none }
+  dialog { width: min(410px, 94vw); border-radius: 16px; border: 0; padding: 24px; color: inherit }
+  dialog::backdrop { background: #0c212955 }
+  h2 { font-size: 21px; overflow-wrap: anywhere }
+  fieldset { border: 0; padding: 0; margin: 20px 0 }
+  label { flex: 1; font-size: 14px }
+  select { display: block; width: 100%; margin-top: 6px; padding-left: 10px }
+  input { accent-color: #087c5d; margin: 0 4px 0 0 }
+  footer { margin-top: 26px; justify-content: end }
+  button[type=submit] { background: #087c5d; color: white }
+  @media (max-width: 720px) {
+    time { font-size: 12px }
+    td, th { font-size: 13px; padding-inline: 3px }
+    th:first-child, td:first-child { padding-left: 8px; width: 80px }
+    th:nth-child(2), td:nth-child(2) { padding-right: 10px; width: 82px }
+    th:last-child, td:last-child { padding-right: 6px }
+    tbody tr:first-child td:first-child::after, td:nth-child(2)::after { display: none }
+    td button { min-width: 62px }
+    small { display: block; font-size: 10px }
+  }
+</style>
+<main>
+  <header>
+    <strong><svg width="34" height="34" viewBox="0 0 24 24" aria-hidden="true"><path fill="#9ef7c9" d="M14 1 4 14h7l-1 9 10-13h-7z"/></svg>elekter</strong>
+    <time></time>
+  </header>
+  <section>
+    <div><h1>Today’s schedule</h1><p>Select a 15-minute slot to override an output.</p></div>
+    <nav aria-label="Legend">
+      <span><i class="on"></i>On</span><span><i class="off"></i>Off</span><span><i class="forced"></i>Override</span>
+    </nav>
+  </section>
+  <article>
+    <p id="message" role="status">Loading schedule…</p>
+    <table><thead><tr></tr></thead><tbody></tbody></table>
+  </article>
+</main>
+<dialog aria-labelledby="device">
+  <form>
+    <h2 id="device"></h2>
+    <p>Override today’s schedule in Tallinn time.</p>
+    <fieldset>
+      <label>From<select id="from"></select></label>
+      <label>Until<select id="until"></select></label>
+    </fieldset>
+    <fieldset>
+      <label><input type="radio" name="mode" value="true">On</label>
+      <label><input type="radio" name="mode" value="false">Off</label>
+      <label><input type="radio" name="mode" value="null">Automatic</label>
+    </fieldset>
+    <footer><button type="button">Cancel</button><button type="submit">Apply</button></footer>
+  </form>
+</dialog>
+<script>
+  const $ = selector => document.querySelector(selector);
+  const dialog = $('dialog'), form = $('form'), from = $('#from'), until = $('#until');
+  const zone = {timeZone: 'Europe/Tallinn', hour: '2-digit', minute: '2-digit'};
+  const clock = new Intl.DateTimeFormat('en-GB', zone);
+  const date = new Intl.DateTimeFormat('en-GB', {...zone, day: 'numeric', month: 'short', year: 'numeric'});
+
+  function edit(name, index, forced) {
+    $('#device').textContent = name;
+    form.elements.mode.value = String(forced);
+    from.selectedIndex = index;
+    from.onchange();
+    dialog.showModal();
+  }
+
+  function render(slots) {
+    const times = slots.map(s => new Date(s.start));
+    const local = times.map(clock.format);
+    const labels = local.map((t, i) => local.indexOf(t) === local.lastIndexOf(t)
+      ? t : times[i].toLocaleTimeString('en-GB', {...zone, timeZoneName: 'shortOffset'}));
+    const options = offset => slots.slice(offset).map((s, i) => new Option(labels[offset + i], s.start));
+    from.replaceChildren(...options(0));
+    const end = new Date(times.at(-1).getTime() + 15 * 60000).toISOString();
+    from.onchange = () => until.replaceChildren(...options(from.selectedIndex + 1), new Option('24:00', end));
+
+    const head = $('thead tr');
+    head.innerHTML = '<th>Time</th><th>Price <small>EUR/MWh</small></th>';
+    for (const name of Object.keys(slots[0].devices)) head.appendChild(document.createElement('th')).textContent = name;
+    const max = Math.max(...slots.map(s => Math.abs(s.price)), 1);
+    const body = $('tbody');
+    body.replaceChildren();
+    slots.forEach((slot, i) => {
+      const row = body.insertRow();
+      row.insertCell().textContent = labels[i];
+      const price = row.insertCell();
+      price.textContent = slot.price.toFixed(2);
+      price.style.setProperty('--price', Math.abs(slot.price) / max * 100 + '%');
+      for (const [name, {automatic, forced}] of Object.entries(slot.devices)) {
+        const button = row.insertCell().appendChild(document.createElement('button'));
+        button.textContent = (forced ?? automatic) ? 'On' : 'Off';
+        button.className = button.textContent.toLowerCase() + (forced === null ? '' : ' forced');
+        button.title = name + ' · ' + labels[i] + ' · Automatic ' + (automatic ? 'on' : 'off');
+        button.onclick = () => edit(name, i, forced);
+      }
+    });
+  }
+
+  let previous;
+  async function refresh() {
+    $('time').textContent = date.format(new Date()) + ' · Tallinn';
+    if (dialog.open) return;
+    const message = $('#message');
+    try {
+      const response = await fetch('/api/schedule');
+      if (!response.ok) throw Error();
+      const data = await response.text();
+      const slots = JSON.parse(data);
+      if (slots.length && data !== previous) render(slots);
+      message.textContent = slots.length ? '' : 'Waiting for today’s prices. Retrying at the next quarter-hour.';
+      previous = data;
+    } catch {
+      message.textContent = 'Schedule unavailable. Reconnecting…';
+    }
+  }
+
+  $('button[type=button]').onclick = () => dialog.close();
+  form.onsubmit = async event => {
+    event.preventDefault();
+    const edit = {device: $('#device').textContent, start: from.value, end: until.value, forced: JSON.parse(form.elements.mode.value)};
+    try {
+      const response = await fetch('/api/overrides', {
+        method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(edit)
+      });
+      if (!response.ok) throw Error();
+    } catch {
+      alert('Could not apply the override. Please check the schedule and try again.');
+    }
+    dialog.close();
+    refresh();
+  };
+  refresh();
+  setInterval(refresh, 15000);
+</script>
+</html>
